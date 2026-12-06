@@ -4,6 +4,7 @@ use typed_path::UnixPath;
 use super::EroFS;
 use crate::backend::AsyncImage;
 use crate::dirent::{DirCursor, DirEntries, DirEntry};
+use crate::error::Widen;
 use crate::{Result, types::Inode};
 
 pub struct ReadDir<'a, I: AsyncImage> {
@@ -17,12 +18,13 @@ impl<'a, I: AsyncImage> ReadDir<'a, I> {
         erofs: &'a EroFS<I>,
         inode: Inode,
         dir: P,
-    ) -> Result<Self> {
+    ) -> Result<Self, I::Error> {
         let entries = DirEntries::new(
             dir.as_ref(),
             inode.data_size(),
             erofs.super_block().blk_size_bits,
-        )?;
+        )
+        .widen()?;
         Ok(Self {
             inode,
             erofs,
@@ -30,25 +32,26 @@ impl<'a, I: AsyncImage> ReadDir<'a, I> {
         })
     }
 
-    pub(super) async fn resume_from(&mut self, cursor: DirCursor) -> Result<()> {
-        self.entries.seek(cursor)?;
+    pub(super) async fn resume_from(&mut self, cursor: DirCursor) -> Result<(), I::Error> {
+        self.entries.seek(cursor).widen()?;
         self.load_block().await?;
         Ok(())
     }
 
-    pub(super) async fn load_block(&mut self) -> Result<bool> {
+    pub(super) async fn load_block(&mut self) -> Result<bool, I::Error> {
         let Some(index) = self.entries.block_to_load() else {
             return Ok(false);
         };
         let offset = index << self.erofs.super_block().blk_size_bits;
         self.entries
-            .set_block(self.erofs.read_inode_block(&self.inode, offset).await?)?;
+            .set_block(self.erofs.read_inode_block(&self.inode, offset).await?)
+            .widen()?;
         Ok(true)
     }
 
-    pub async fn next_entry(&mut self) -> Result<Option<DirEntry>> {
+    pub async fn next_entry(&mut self) -> Result<Option<DirEntry>, I::Error> {
         loop {
-            if let Some(entry) = self.entries.next_entry()? {
+            if let Some(entry) = self.entries.next_entry().widen()? {
                 return Ok(Some(entry));
             }
             if !self.load_block().await? {

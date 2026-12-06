@@ -49,6 +49,8 @@ impl Image for &Source<'_> {
 }
 
 impl AsyncImage for &Source<'_> {
+    type Error = core::convert::Infallible;
+
     async fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
         if buf.is_empty() {
             return Ok(());
@@ -756,4 +758,68 @@ fn symlink_reads_preserve_bytes_and_validate_targets() {
             }
         }
     }
+}
+
+/// A backend failure the reader must hand back untouched.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error("device fault at offset {0}")]
+struct Fault(u64);
+
+struct Faulty<'a>(&'a Source<'a>);
+
+impl AsyncImage for Faulty<'_> {
+    type Error = Fault;
+
+    async fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> Result<(), Fault> {
+        if self.0.fail.load(Relaxed) {
+            return Err(Error::Image(Fault(offset)));
+        }
+        AsyncImage::read_exact_at(&self.0, buf, offset)
+            .await
+            .map_err(Error::widen)
+    }
+}
+
+#[test]
+fn image_read_failures_surface_as_the_backend_error() {
+    let data = image();
+    let source = Source::new(&data);
+    let fs = ready(AsyncEroFS::new(Faulty(&source))).unwrap();
+    let root = ready(fs.get_inode(1)).unwrap();
+    let mut file = ready(fs.open("/a")).unwrap();
+    let mut dir = ready(fs.read_dir("/")).unwrap();
+    let mut buf = [0; 16];
+    assert_eq!(ready(file.read_at(&mut buf, 0)).unwrap(), 16);
+    assert_eq!(buf, [b'A'; 16]);
+
+    source.fail.store(true, Relaxed);
+    // Inode 2's data starts at block 10 (5120), the root directory's at block 8 (4096),
+    // and the superblock at offset 1024.
+    assert!(matches!(
+        ready(file.read_at(&mut buf, 0)),
+        Err(Error::Image(Fault(5120)))
+    ));
+    assert!(matches!(
+        ready(crate::backend::AsyncRead::read(&mut file, &mut buf)),
+        Err(Error::Image(Fault(5120)))
+    ));
+    assert!(matches!(
+        ready(dir.next_entry()),
+        Some(Err(Error::Image(Fault(4096))))
+    ));
+    // Opening "/a" already indexed block 0 (4096) when `lookup-cache` is enabled,
+    // so looking up "b" skips directly to block 1 (4608).
+    let expected_lookup_offset = if cfg!(feature = "lookup-cache") {
+        4608
+    } else {
+        4096
+    };
+    assert!(matches!(
+        ready(fs.get_child_nid(root, b"b")),
+        Err(Error::Image(Fault(offset))) if offset == expected_lookup_offset
+    ));
+    assert!(matches!(
+        ready(AsyncEroFS::new(Faulty(&source))),
+        Err(Error::Image(Fault(1024)))
+    ));
 }
