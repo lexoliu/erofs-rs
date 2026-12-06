@@ -8,6 +8,7 @@ use super::file::File;
 use super::walkdir::WalkDir;
 use crate::backend::AsyncImage;
 use crate::dirent;
+use crate::error::Widen;
 use crate::filesystem::{BlockPlan, EroFSCore};
 use crate::metadata::{self, ReadSource};
 use crate::types::*;
@@ -32,25 +33,25 @@ impl<I: AsyncImage> EroFS<I> {
     /// Creates a new async `EroFS` instance from an async backend image source.
     ///
     /// Rejects images requiring unsupported incompatible features or additional images.
-    pub async fn new(image: I) -> Result<Self> {
+    pub async fn new(image: I) -> Result<Self, I::Error> {
         Self::new_with_devices(image, Vec::new()).await
     }
 
     /// Opens an image with additional backing images in on-disk device-table order.
     /// The number of supplied images must match the active device table.
-    pub async fn new_with_devices(image: I, devices: Vec<I>) -> Result<Self> {
+    pub async fn new_with_devices(image: I, devices: Vec<I>) -> Result<Self, I::Error> {
         let mut super_block = [0; SuperBlock::size()];
         image
             .read_exact_at(&mut super_block, SUPER_BLOCK_OFFSET)
             .await?;
-        let mut core = EroFSCore::new(&super_block)?;
-        let extensions = core.extension_range()?;
+        let mut core = EroFSCore::new(&super_block).widen()?;
+        let extensions = core.extension_range().widen()?;
         if !extensions.is_empty() {
             let mut data = vec![0; (extensions.end - extensions.start) as usize]; // At most 255 slots.
             image.read_exact_at(&mut data, extensions.start).await?;
-            core.set_extensions(&data)?;
+            core.set_extensions(&data).widen()?;
         }
-        let range = core.device_table_range(devices.len())?;
+        let range = core.device_table_range(devices.len()).widen()?;
         if !range.is_empty() {
             let size = (range.end - range.start) as usize; // At most 65535 device slots.
             let mut data = Vec::new();
@@ -58,7 +59,7 @@ impl<I: AsyncImage> EroFS<I> {
                 .map_err(|_| Error::OutOfBounds("cannot allocate device table".into()))?;
             data.resize(size, 0);
             image.read_exact_at(&mut data, range.start).await?;
-            core.set_device_table(&data)?;
+            core.set_device_table(&data).widen()?;
         }
         Ok(Self {
             image,
@@ -72,7 +73,7 @@ impl<I: AsyncImage> EroFS<I> {
         self.core.devices()
     }
 
-    fn image_for_device(&self, id: u16) -> Result<&I> {
+    fn image_for_device(&self, id: u16) -> Result<&I, I::Error> {
         if id == 0 {
             return Ok(&self.image);
         }
@@ -82,12 +83,12 @@ impl<I: AsyncImage> EroFS<I> {
     }
 
     /// Recursively walks a directory tree starting from the given path.
-    pub async fn walk_dir(&self, root: impl AsRef<UnixPath>) -> Result<WalkDir<'_, I>> {
+    pub async fn walk_dir(&self, root: impl AsRef<UnixPath>) -> Result<WalkDir<'_, I>, I::Error> {
         WalkDir::new(self, root.as_ref()).await
     }
 
     /// Lists the immediate contents of a directory.
-    pub async fn read_dir(&self, path: impl AsRef<UnixPath>) -> Result<WalkDir<'_, I>> {
+    pub async fn read_dir(&self, path: impl AsRef<UnixPath>) -> Result<WalkDir<'_, I>, I::Error> {
         Ok(WalkDir::new(self, path.as_ref()).await?.max_depth(1))
     }
 
@@ -98,7 +99,7 @@ impl<I: AsyncImage> EroFS<I> {
     /// # Errors
     ///
     /// Returns an error if the path doesn't exist or is not a regular file.
-    pub async fn open(&self, path: impl AsRef<UnixPath>) -> Result<File<'_, I>> {
+    pub async fn open(&self, path: impl AsRef<UnixPath>) -> Result<File<'_, I>, I::Error> {
         let inode = self
             .get_path_inode(path.as_ref())
             .await?
@@ -110,7 +111,7 @@ impl<I: AsyncImage> EroFS<I> {
     /// Opens a file from an inode directly.
     ///
     /// The inode must originate from this filesystem, for example from directory traversal.
-    pub fn open_inode_file(&self, inode: Inode) -> Result<File<'_, I>> {
+    pub fn open_inode_file(&self, inode: Inode) -> Result<File<'_, I>, I::Error> {
         if !inode.is_file() {
             return Err(Error::NotAFile(format!(
                 "inode {} is not a regular file",
@@ -124,7 +125,7 @@ impl<I: AsyncImage> EroFS<I> {
     /// Reads the target of a symbolic link inode from this filesystem without following it.
     /// The inode must originate from this filesystem. Target bytes are preserved;
     /// empty targets and targets containing NUL are rejected.
-    pub async fn read_link_inode(&self, inode: Inode) -> Result<UnixPathBuf> {
+    pub async fn read_link_inode(&self, inode: Inode) -> Result<UnixPathBuf, I::Error> {
         if !inode.is_symlink() {
             return Err(Error::NotASymlink(inode.id()));
         }
@@ -150,7 +151,7 @@ impl<I: AsyncImage> EroFS<I> {
 
     /// Reads all visible extended attributes without following symbolic links.
     /// Names and values are preserved as bytes; absent attributes yield an empty map.
-    pub async fn xattrs(&self, path: impl AsRef<UnixPath>) -> Result<Xattrs> {
+    pub async fn xattrs(&self, path: impl AsRef<UnixPath>) -> Result<Xattrs, I::Error> {
         let inode = self
             .get_path_inode(path.as_ref())
             .await?
@@ -161,8 +162,8 @@ impl<I: AsyncImage> EroFS<I> {
     /// Reads extended attributes of an inode obtained from this filesystem.
     /// Attribute values are copied without reading the subject's file data.
     /// Metadata may require decoding the metabox or special packed inode.
-    pub async fn xattrs_inode(&self, inode: Inode) -> Result<Xattrs> {
-        let mut reader = XattrRead::new(&self.core, &inode)?;
+    pub async fn xattrs_inode(&self, inode: Inode) -> Result<Xattrs, I::Error> {
+        let mut reader = XattrRead::new(&self.core, &inode).widen()?;
         let mut cached = Vec::new();
         let mut cached_offset = 0;
         let mut cached_source = ReadSource::Device(0);
@@ -181,11 +182,11 @@ impl<I: AsyncImage> EroFS<I> {
                 let data = request
                     .in_buffer(cached_offset, &cached)
                     .ok_or_else(|| Error::OutOfBounds("failed to read xattr metadata".into()))?;
-                reader.resume(data)?;
+                reader.resume(data).widen()?;
             } else {
                 let mut data = vec![0; request.size];
                 self.image.read_exact_at(&mut data, request.offset).await?;
-                reader.resume(&data)?;
+                reader.resume(&data).widen()?;
             }
         }
         Ok(reader.finish())
@@ -207,7 +208,7 @@ impl<I: AsyncImage> EroFS<I> {
         &self,
         parent: impl Into<InodeOrNid>,
         name: &[u8],
-    ) -> Result<Option<u64>> {
+    ) -> Result<Option<u64>, I::Error> {
         let parent = match parent.into() {
             InodeOrNid::Nid(nid) => self.get_inode(nid).await?,
             InodeOrNid::Inode(inode) => inode,
@@ -226,7 +227,7 @@ impl<I: AsyncImage> EroFS<I> {
         &self,
         parent: impl Into<InodeOrNid>,
         name: &[u8],
-    ) -> Result<Option<Inode>> {
+    ) -> Result<Option<Inode>, I::Error> {
         let parent = parent.into();
         let Some(nid) = self.get_child_nid(parent, name).await? else {
             return Ok(None);
@@ -239,9 +240,9 @@ impl<I: AsyncImage> EroFS<I> {
         self.get_inode(nid).await.map(Some)
     }
 
-    pub async fn get_inode(&self, nid: u64) -> Result<Inode> {
-        let offset = self.core.get_inode_offset(nid)?;
-        let source = self.core.metadata_source(nid)?;
+    pub async fn get_inode(&self, nid: u64) -> Result<Inode, I::Error> {
+        let offset = self.core.get_inode_offset(nid).widen()?;
+        let source = self.core.metadata_source(nid).widen()?;
         let compact_size = InodeCompact::size();
         let extended_offset = offset
             .checked_add(compact_size as u64)
@@ -249,7 +250,7 @@ impl<I: AsyncImage> EroFS<I> {
         let mut buf = [0u8; InodeExtended::size()];
         self.read_source(source, &mut buf[..compact_size], offset)
             .await?;
-        let (_, size) = EroFSCore::inode_header(&buf[..compact_size])?;
+        let (_, size) = EroFSCore::inode_header(&buf[..compact_size]).widen()?;
         if size > compact_size {
             offset
                 .checked_add(size as u64)
@@ -257,11 +258,11 @@ impl<I: AsyncImage> EroFS<I> {
             self.read_source(source, &mut buf[compact_size..size], extended_offset)
                 .await?;
         }
-        self.core.parse_inode(&buf[..size], nid)
+        self.core.parse_inode(&buf[..size], nid).widen()
     }
 
-    async fn source_inode(&self, nid: u64) -> Result<Inode> {
-        metadata::primary_inode(nid)?;
+    async fn source_inode(&self, nid: u64) -> Result<Inode, I::Error> {
+        metadata::primary_inode(nid).widen()?;
         // Boxing breaks the async type cycle, not the on-disk cycle: special
         // inode headers are required to reside in primary metadata.
         let inode = Box::pin(self.get_inode(nid)).await?;
@@ -273,7 +274,12 @@ impl<I: AsyncImage> EroFS<I> {
         Ok(inode)
     }
 
-    async fn read_source(&self, source: ReadSource, buf: &mut [u8], offset: u64) -> Result<()> {
+    async fn read_source(
+        &self,
+        source: ReadSource,
+        buf: &mut [u8],
+        offset: u64,
+    ) -> Result<(), I::Error> {
         match source {
             ReadSource::Device(device) => {
                 self.image_for_device(device)?
@@ -290,8 +296,13 @@ impl<I: AsyncImage> EroFS<I> {
     }
 
     // Retain coverage beyond the requested end for iterator-local metadata caches.
-    async fn read_inode_range(&self, inode: &Inode, offset: u64, size: usize) -> Result<Vec<u8>> {
-        metadata::validate_range(inode, offset, size)?;
+    async fn read_inode_range(
+        &self,
+        inode: &Inode,
+        offset: u64,
+        size: usize,
+    ) -> Result<Vec<u8>, I::Error> {
+        metadata::validate_range(inode, offset, size).widen()?;
         if size == 0 {
             return Ok(Vec::new());
         }
@@ -313,15 +324,23 @@ impl<I: AsyncImage> EroFS<I> {
         Ok(data)
     }
 
-    pub(crate) async fn read_inode_block(&self, inode: &Inode, offset: u64) -> Result<Vec<u8>> {
-        let size = self.core.block_read_size(inode, offset)?;
+    pub(crate) async fn read_inode_block(
+        &self,
+        inode: &Inode,
+        offset: u64,
+    ) -> Result<Vec<u8>, I::Error> {
+        let size = self.core.block_read_size(inode, offset).widen()?;
         let mut data = self.read_inode_range(inode, offset, size).await?;
         data.truncate(size);
         Ok(data)
     }
 
-    pub(crate) async fn read_inode_data(&self, inode: &Inode, offset: u64) -> Result<Vec<u8>> {
-        let mut plan = self.core.plan_inode_read(inode, offset)?;
+    pub(crate) async fn read_inode_data(
+        &self,
+        inode: &Inode,
+        offset: u64,
+    ) -> Result<Vec<u8>, I::Error> {
+        let mut plan = self.core.plan_inode_read(inode, offset).widen()?;
         let mut limit = usize::MAX;
         loop {
             match plan {
@@ -337,7 +356,7 @@ impl<I: AsyncImage> EroFS<I> {
                 BlockPlan::Hole { size } => return Ok(vec![0; size.min(limit)]),
                 BlockPlan::Fragment { offset, size } => {
                     let packed = self.get_inode(self.core.super_block.packed_nid).await?;
-                    plan = self.core.plan_fragment(&packed, offset, size)?;
+                    plan = self.core.plan_fragment(&packed, offset, size).widen()?;
                     limit = usize::try_from(size).unwrap_or(usize::MAX);
                 }
                 BlockPlan::Chunked {
@@ -351,13 +370,10 @@ impl<I: AsyncImage> EroFS<I> {
                     let mut data = [0u8; 8];
                     let data = &mut data[..EroFSCore::chunk_entry_size(format)];
                     self.read_source(source, data, addr_offset).await?;
-                    plan = self.core.resolve_chunk_read(
-                        data,
-                        format,
-                        block_index,
-                        offset_in_block,
-                        size,
-                    )?;
+                    plan = self
+                        .core
+                        .resolve_chunk_read(data, format, block_index, offset_in_block, size)
+                        .widen()?;
                 }
                 BlockPlan::CompressionMetadata {
                     source,
@@ -367,32 +383,36 @@ impl<I: AsyncImage> EroFS<I> {
                 } => {
                     let mut data = vec![0; size];
                     self.read_source(source, &mut data, offset).await?;
-                    plan = reader.resume(&self.core, offset, &data)?;
+                    plan = reader.resume(&self.core, offset, &data).widen()?;
                 }
                 BlockPlan::Encoded(extent) => {
                     let mut data = vec![0; extent.size];
                     self.read_source(extent.source, &mut data, extent.offset)
                         .await?;
-                    return extent.decode(&data, limit);
+                    return extent.decode(&data, limit).widen();
                 }
             }
         }
     }
 
-    async fn find_child_nid(&self, dir: &Inode, name: &[u8]) -> Result<Option<u64>> {
+    async fn find_child_nid(&self, dir: &Inode, name: &[u8]) -> Result<Option<u64>, I::Error> {
         if name == b"." {
             return Ok(Some(dir.id()));
         }
         for (i, count) in self.core.lookup_blocks(dir, name) {
             let block = self.read_inode_block(dir, i * self.core.block_size).await?;
-            if let Some(nid) = self.core.lookup_block(dir.id(), i, name, &block, count)? {
+            if let Some(nid) = self
+                .core
+                .lookup_block(dir.id(), i, name, &block, count)
+                .widen()?
+            {
                 return Ok(Some(nid));
             }
         }
         Ok(None)
     }
 
-    pub(crate) async fn get_path_inode(&self, path: &UnixPath) -> Result<Option<Inode>> {
+    pub(crate) async fn get_path_inode(&self, path: &UnixPath) -> Result<Option<Inode>, I::Error> {
         let mut nid = self.core.super_block.root_inode_id();
 
         for part in path
