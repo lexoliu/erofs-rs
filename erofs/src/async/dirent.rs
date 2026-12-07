@@ -32,7 +32,15 @@ impl<'a, I: AsyncImage> ReadDir<'a, I> {
         })
     }
 
-    pub(super) async fn resume_from(&mut self, cursor: DirCursor) -> Result<(), I::Error> {
+    /// Starts or repositions the listing at a cursor from the same directory and image.
+    /// Pass [`DirCursor::START`] or the `cursor` of the last accepted [`DirEntry`].
+    /// Earlier directory blocks are not read.
+    pub async fn resume_from(mut self, cursor: DirCursor) -> Result<Self, I::Error> {
+        self.seek_and_load(cursor).await?;
+        Ok(self)
+    }
+
+    pub(super) async fn seek_and_load(&mut self, cursor: DirCursor) -> Result<(), I::Error> {
         self.entries.seek(cursor).widen()?;
         self.load_block().await?;
         Ok(())
