@@ -93,6 +93,6 @@ pub mod types;
 
 pub use devices::DeviceInfo;
 pub use dirent::DirEntry;
-pub use error::*;
+pub use error::{Error, Result};
 pub use sync::{DirCursor, EroFS, ReadDir, WalkDir, WalkDirEntry};
 pub use xattr::Xattrs;
